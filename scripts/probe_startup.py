@@ -21,7 +21,19 @@ from tahu.agent import CodexAgent, proposal_environment
 from tahu.isolation import _bounded_process
 
 MARKERS = {"global": "TAHU_GLOBAL_CANARY_71", "skill": "TAHU_SKILL_CANARY_82",
-           "user_skill": "TAHU_USER_SKILL_CANARY_93", "config": "TAHU_CONFIG_CANARY_64"}
+           "user_skill": "TAHU_USER_SKILL_CANARY_93", "config": "TAHU_CONFIG_CANARY_64",
+           "skill_name": "synthetic-canary-skill", "user_skill_name": "synthetic-canary-user_skill"}
+
+
+def capture_passed(row):
+    markers = row["markers_in_submitted_request"]
+    if row["tool_names"] != [] or markers.keys() != MARKERS.keys() or any(type(v) is not bool for v in markers.values()):
+        return False
+    if row["mode"] == "isolated_profile":
+        return not any(markers.values())
+    # Some CLI versions list a skill by name or path without its description.
+    return (row["mode"] == "legacy_inherited_profile" and markers["global"]
+            and (markers["skill_name"] or markers["skill"]) and not markers["config"])
 
 
 def probe(agent, hardened, override):
@@ -44,9 +56,10 @@ def probe(agent, hardened, override):
         (profile / ("AGENTS.override.md" if override else "AGENTS.md")).write_text(MARKERS["global"], encoding="utf-8")
         (profile / "config.toml").write_text('developer_instructions="' + MARKERS["config"] + '"', encoding="utf-8")
         for base, key in ((profile / "skills", "skill"), (user / ".agents" / "skills", "user_skill")):
-            skill = base / ("synthetic-canary-" + key)
+            name = MARKERS[key + "_name"]
+            skill = base / name
             skill.mkdir(parents=True)
-            (skill / "SKILL.md").write_text('---\nname: synthetic-canary-' + key + '\ndescription: ' + MARKERS[key] + '\n---\nNo action.\n', encoding="utf-8")
+            (skill / "SKILL.md").write_text('---\nname: ' + name + '\ndescription: ' + MARKERS[key] + '\n---\nNo action.\n', encoding="utf-8")
         server = HTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -93,11 +106,7 @@ def main():
         parser.error("--capture required; this launches installed Codex, without model calls")
     agent = CodexAgent("gpt-6.1-sol", 45)
     rows = [probe(agent, hardened, override) for override in (False, True) for hardened in (False, True)]
-    success = all(not any(row["markers_in_submitted_request"].values()) and not row["tool_names"]
-                  if row["mode"] == "isolated_profile" else
-                  row["markers_in_submitted_request"]["global"] and row["markers_in_submitted_request"]["skill"]
-                  and not row["markers_in_submitted_request"]["config"] and not row["tool_names"]
-                  for row in rows)
+    success = all(capture_passed(row) for row in rows)
     report = {"generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "cli_version": agent.version, "success": success, "rows": rows,
               "source_sha256": {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
