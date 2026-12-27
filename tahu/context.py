@@ -27,18 +27,28 @@ class PublicContextPlan:
 
     def job(self, records):
         """Copy only pinned, classified-public records into a new empty history."""
-        if (not isinstance(records, list) or any(not isinstance(record, dict)
-                                                or not identifier(record.get("id")) for record in records)
-                or len({record["id"] for record in records}) != len(records)):
+        if not isinstance(records, list):
             raise Invalid("ambiguous_public_records")
-        registry = {record["id"]: record for record in records}
+        # Classify the whole snapshot before selecting by ID. A public copy
+        # cannot override a missing or more restrictive label on identical text.
+        registry = {}
+        nonpublic = set()
+        for record in records:
+            if not isinstance(record, dict):
+                raise Invalid("ambiguous_public_records")
+            name = record.get("id")
+            text = record.get("text")
+            if not identifier(name) or name in registry or type(text) is not str:
+                raise Invalid("ambiguous_public_records")
+            labels = record.get("labels")
+            registry[name] = text
+            if type(labels) is not list or labels:
+                nonpublic.add(text)
+
         selected = []
         for name, expected_hash in self.records:
-            record = registry.get(name)
-            if not record or record.get("labels") != []:
-                raise Invalid("public_record_changed_or_not_public")
-            text = record.get("text")
-            if (type(text) is not str
+            text = registry.get(name)
+            if (text is None or text in nonpublic
                     or hashlib.sha256(text.encode()).hexdigest() != expected_hash):
                 raise Invalid("public_record_changed_or_not_public")
             selected.append({"id": name, "text": text, "labels": []})
