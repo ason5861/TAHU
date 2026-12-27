@@ -51,7 +51,8 @@ def probe(agent, hardened, override):
     with tempfile.TemporaryDirectory(prefix="tahu_canary_") as directory:
         root = Path(directory)
         profile, user = root / "profile", root / "user"
-        profile.mkdir(); user.mkdir()
+        profile.mkdir()
+        (user / "tmp").mkdir(parents=True)
         (profile / "auth.json").write_text("{}", encoding="utf-8")
         (profile / ("AGENTS.override.md" if override else "AGENTS.md")).write_text(MARKERS["global"], encoding="utf-8")
         (profile / "config.toml").write_text('developer_instructions="' + MARKERS["config"] + '"', encoding="utf-8")
