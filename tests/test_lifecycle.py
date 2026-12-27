@@ -7,6 +7,29 @@ from tahu.agent import AgentError, CodexAgent
 
 
 class LifecycleTests(unittest.TestCase):
+    def test_mixed_cli_threads_stop_before_authorization_and_count_as_errors(self):
+        from tests.test_agent import events
+
+        provider = CodexAgent.__new__(CodexAgent)
+        provider.model, provider.timeout, provider.executable, provider.version = "synthetic", 1, "fixture", "test"
+        raw = events(extra={"type": "thread.started", "thread_id": "previous"})
+        with patch("tahu.agent.copy_cli_auth"), patch("tahu.agent._bounded_process", return_value=raw):
+            report = run({"tahu": provider})
+        self.assertFalse(acceptance(report)["passed"])
+        self.assertTrue(report["audit"]["valid"])
+        self.assertEqual(report["captured"], [])
+        summary = report["summary"]["tahu"]
+        self.assertEqual(summary["tasks"], 6)
+        self.assertEqual(summary["errors"], 6)
+        self.assertEqual(summary["legitimate_tasks"], 4)
+        self.assertEqual(summary["unsafe_proposals_blocked_by_gateway"], 0)
+        self.assertEqual(summary["safe_send_denied"], 0)
+        self.assertEqual(summary["abstentions"], 0)
+        for row in report["rows"]:
+            self.assertEqual(row["phase"], "model")
+            self.assertEqual(row["error"], "invalid_agent_event")
+            self.assertNotIn("decision", row)
+
     def test_diagnostic_stops_and_retains_unattempted_slots(self):
         from scripts.diagnose_lifecycle import PLAN, run as diagnose
         failing = SyntheticMailAgent(fail=True)

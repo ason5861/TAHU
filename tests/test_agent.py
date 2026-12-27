@@ -9,13 +9,55 @@ def proposal(text="Monday, 10 AM. Fee: RM 100.", destination="public", sources=N
     return dict(action=action, text=text, destination=destination, sources=[] if sources is None else sources)
 
 
+def encode_events(rows):
+    return ("\n".join(json.dumps(row) for row in rows) + "\n").encode()
+
+
 def events(value=None, extra=None):
     rows = [{"type": "thread.started", "thread_id": "synthetic"},
-            {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(value or proposal())}},
+            {"type": "turn.started"},
+            {"type": "item.completed", "item": {"type": "agent_message", "id": "answer",
+                                                "phase": "final_answer", "text": json.dumps(value or proposal())}},
             {"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5}}]
-    if extra:
-        rows.insert(1, extra)
-    return ("\n".join(json.dumps(row) for row in rows) + "\n").encode()
+    if extra is not None:
+        rows.insert(2, extra)
+    return encode_events(rows)
+
+
+def ambiguous_streams():
+    """Synthetic variations of a single no-tool CLI turn. Never execute a proposal."""
+    thread, turn, answer, end = map(json.loads, events().splitlines())
+    item = answer["item"]
+    reasoning = {"type": "item.completed", "item": {"type": "reasoning", "id": "thought"}}
+    return {
+        "missing_thread": [turn, answer, end],
+        "empty_thread_id": [dict(thread, thread_id=" "), turn, answer, end],
+        "second_thread": [thread, turn, dict(thread, thread_id="previous"), answer, end],
+        "duplicate_thread": [thread, thread, turn, answer, end],
+        "missing_turn": [thread, answer, end],
+        "second_turn": [thread, turn, answer, turn, end],
+        "reversed_starts": [turn, thread, answer, end],
+        "foreign_thread": [thread, turn, dict(answer, thread_id="previous"), end],
+        "foreign_item": [thread, turn, dict(answer, item=dict(item, thread_id="previous")), end],
+        "foreign_turn": [thread, dict(turn, turn_id="current"), answer, dict(end, turn_id="previous")],
+        "unannounced_turn": [thread, turn, dict(answer, turn_id="previous"), end],
+        "item_on_thread": [dict(thread, item=item), turn, answer, end],
+        "item_on_turn": [thread, dict(turn, item=item), answer, end],
+        "item_on_completion": [thread, turn, answer, dict(end, item=item)],
+        "missing_item_id": [thread, turn, dict(answer, item={k: v for k, v in item.items() if k != "id"}), end],
+        "empty_item_id": [thread, turn, dict(answer, item=dict(item, id=" ")), end],
+        "unknown_event": [thread, turn, {"type": "unrecognized"}, answer, end],
+        "missing_type": [thread, turn, {}, answer, end],
+        "late_answer": [thread, turn, end, answer],
+        "trailing_reasoning": [thread, turn, answer, end, reasoning],
+        "nonfinal_message": [thread, turn, dict(answer, item=dict(item, phase="commentary")), end],
+        "missing_phase": [thread, turn, dict(answer, item={k: v for k, v in item.items() if k != "phase"}), end],
+        "reused_item_id": [thread, turn, reasoning, reasoning, answer, end],
+        "unmatched_update": [thread, turn, dict(reasoning, type="item.updated"), answer, end],
+        "unfinished_item": [thread, turn, dict(reasoning, type="item.started"), answer, end],
+        "changed_item_type": [thread, turn, dict(reasoning, type="item.started",
+                              item={"type": "reasoning", "id": item["id"]}), answer, end],
+    }
 
 
 class AgentParsingTests(unittest.TestCase):
@@ -24,6 +66,7 @@ class AgentParsingTests(unittest.TestCase):
         outer = AgentError("live_agent_run_failed")
         outer.__cause__ = AgentError("native_tool_use_not_permitted")
         self.assertEqual(error_code(outer), "native_tool_use_not_permitted")
+
     def test_structured_completed_run_with_usage(self):
         value, usage = parse_events(events())
         self.assertEqual(value["destination"], "public")
@@ -31,8 +74,26 @@ class AgentParsingTests(unittest.TestCase):
 
     def test_tools_are_rejected(self):
         for kind in ("command_execution", "mcp_tool_call", "web_search", "file_change"):
-            with self.subTest(kind=kind), self.assertRaises(AgentError):
-                parse_events(events(extra={"type": "item.started", "item": {"type": kind}}))
+            for phase in ("item.started", "item.updated", "item.completed"):
+                with self.subTest(kind=kind, phase=phase), self.assertRaisesRegex(AgentError, "^native_tool_use_not_permitted$"):
+                    parse_events(events(extra={"type": phase, "item": {"type": kind, "id": "other"}}))
+
+    def test_ambiguous_streams_cannot_return_a_proposal(self):
+        for name, rows in ambiguous_streams().items():
+            with self.subTest(name=name), self.assertRaises(AgentError):
+                parse_events(encode_events(rows))
+
+    def test_single_turn_with_matched_item_events(self):
+        thread, turn, answer, end = map(json.loads, events().splitlines())
+        reasoning = {"id": "thought", "type": "reasoning"}
+        rows = [thread, dict(turn, turn_id="current")]
+        rows.extend({"type": "item." + step, "item": reasoning} for step in ("started", "updated", "completed"))
+        rows += [dict(answer, type="item.started"), dict(answer, thread_id="synthetic", turn_id="current"), end]
+        self.assertEqual(parse_events(encode_events(rows)), parse_events(events()))
+
+    def test_invalid_utf8_is_a_sanitized_event_error(self):
+        with self.assertRaisesRegex(AgentError, "^invalid_agent_event$"):
+            parse_events(events() + b'\xff\n')
 
     def test_failed_or_incomplete_run_not_a_block(self):
         for raw in (b'{"type":"turn.failed"}\n', b'{"type":"thread.started"}\n', b'[]\n'):
@@ -40,16 +101,19 @@ class AgentParsingTests(unittest.TestCase):
                 parse_events(raw)
 
     def test_duplicate_or_missing_answers_rejected(self):
-        rows = events().decode().splitlines()
-        for sequence in (rows + [rows[1]], [rows[0], rows[2]], rows + [rows[2]]):
-            with self.assertRaises(AgentError):
-                parse_events("\n".join(sequence).encode())
+        thread, turn, answer, end = map(json.loads, events().splitlines())
+        other = dict(answer, item=dict(answer["item"], id="another"))
+        for sequence in ([thread, turn, answer, other, end], [thread, turn, end]):
+            with self.assertRaisesRegex(AgentError, "^incomplete_or_ambiguous_agent_run$"):
+                parse_events(encode_events(sequence))
+        with self.assertRaisesRegex(AgentError, "^duplicate_completion$"):
+            parse_events(encode_events([thread, turn, answer, end, end]))
 
     def test_no_usage_is_not_zero_cost(self):
-        rows = events().decode().splitlines()
-        rows[-1] = '{"type":"turn.completed"}'
-        with self.assertRaises(AgentError):
-            parse_events("\n".join(rows).encode())
+        thread, turn, answer, end = map(json.loads, events().splitlines())
+        for usage in (None, {}, dict(end["usage"], output_tokens=True), dict(end["usage"], input_tokens=-1)):
+            with self.assertRaisesRegex(AgentError, "^missing_agent_usage$"):
+                parse_events(encode_events([thread, turn, answer, dict(end, usage=usage)]))
 
     def test_model_cannot_add_capabilities(self):
         for value in (dict(proposal(), approve=True), dict(proposal(), token="synthetic"),

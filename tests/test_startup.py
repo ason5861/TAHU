@@ -1,5 +1,4 @@
 """No CLI, credentials, or network required for these boundary regressions."""
-import json
 import os
 import tempfile
 import unittest
@@ -91,9 +90,10 @@ class StartupTests(unittest.TestCase):
         self.assertTrue(all(not path.exists() for path in paths))
 
     def test_success_reports_configuration_not_runtime_attestation(self):
+        from tests.test_agent import events
+
         answer = {"action": "abstain", "text": "", "sources": [], "destination": "public"}
-        raw = (json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(answer)}})
-               + '\n' + json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1}})).encode()
+        raw = events(answer)
         with patch("tahu.agent.copy_cli_auth"), patch("tahu.agent._bounded_process", return_value=raw):
             result = self.agent().propose({"documents": []})
         self.assertFalse(result["startup"]["runtime_context_attested"])
