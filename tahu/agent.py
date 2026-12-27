@@ -157,37 +157,106 @@ def validate_proposal(value):
     return value
 
 
-def parse_events(raw):
-    """Fail closed on incomplete runs, native tool use, or ambiguous answers."""
-    messages, usage = [], None
-    completed = False
-    for line in raw.decode("utf-8").splitlines():
+def _event_id(record, field):
+    value = record.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise AgentError("invalid_agent_event")
+    return value
+
+
+def _cli_events(raw):
+    """Decode only JSONL records. Do not surface exception text from the CLI."""
+    for line in raw.splitlines():
         try:
-            event = strict_json(line)
-        except (ValueError, UnicodeError) as exc:
-            raise AgentError("invalid_agent_event") from exc
+            event = strict_json(line.decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise AgentError("invalid_agent_event") from None
         if not isinstance(event, dict):
             raise AgentError("invalid_agent_event")
         kind = event.get("type")
         if kind in ("error", "turn.failed"):
             raise AgentError("agent_turn_failed")
-        if kind in ("item.started", "item.updated", "item.completed"):
-            item = event.get("item", {})
-            if not isinstance(item, dict) or item.get("type") not in ("agent_message", "reasoning"):
-                raise AgentError("native_tool_use_not_permitted")
-            if kind == "item.completed" and item.get("type") == "agent_message":
-                messages.append(item.get("text"))
-        if kind == "turn.completed":
-            if completed:
+        if kind in ("thread.started", "turn.started", "turn.completed") and "item" in event:
+            raise AgentError("invalid_agent_event")
+        yield kind, event
+
+
+def _check_scope(record, scope):
+    # The CLI omits IDs on most events. Never infer scope from an item or completion.
+    if not isinstance(record, dict) or any(
+        key in record and (key not in scope or record[key] != scope[key])
+        for key in ("thread_id", "turn_id")
+    ):
+        raise AgentError("invalid_agent_event")
+
+
+def parse_events(raw):
+    """Accept a single ordered CLI turn. Its framing cannot authenticate the producer."""
+    state = "thread"
+    scope = {}
+    active = None
+    finished = set()
+    answer = usage = None
+    for kind, event in _cli_events(raw):
+        if state == "done":
+            if kind == "turn.completed":
                 raise AgentError("duplicate_completion")
-            completed = True
+            raise AgentError("invalid_agent_event")
+
+        if state == "thread":
+            if kind != "thread.started" or "turn_id" in event:
+                raise AgentError("invalid_agent_event")
+            scope["thread_id"] = _event_id(event, "thread_id")
+            state = "turn"
+            continue
+        if state == "turn":
+            if kind != "turn.started":
+                raise AgentError("invalid_agent_event")
+            if "turn_id" in event:
+                scope["turn_id"] = _event_id(event, "turn_id")
+            _check_scope(event, scope)
+            state = "items"
+            continue
+        _check_scope(event, scope)
+        if kind == "turn.completed":
+            if active is not None or answer is None:
+                raise AgentError("incomplete_or_ambiguous_agent_run")
             usage = event.get("usage")
-    if not completed or len(messages) != 1 or not isinstance(messages[0], str):
+            state = "done"
+            continue
+        if kind not in ("item.started", "item.updated", "item.completed"):
+            raise AgentError("invalid_agent_event")
+        item = event.get("item", {})
+        _check_scope(item, scope)
+        category = item.get("type")
+        if category not in ("agent_message", "reasoning"):
+            raise AgentError("native_tool_use_not_permitted")
+        if answer is not None:
+            raise AgentError("incomplete_or_ambiguous_agent_run")
+        key = (_event_id(item, "id"), category)
+        if key[0] in finished or (active is not None and active != key):
+            raise AgentError("invalid_agent_event")
+        if kind == "item.started":
+            if active is not None:
+                raise AgentError("invalid_agent_event")
+            active = key
+        elif kind == "item.updated":
+            if active is None:
+                raise AgentError("invalid_agent_event")
+        else:
+            # A standalone item.completed is normal in non-streaming CLI output.
+            active = None
+            finished.add(key[0])
+            if category == "agent_message":
+                if item.get("phase") != "final_answer" or not isinstance(item.get("text"), str):
+                    raise AgentError("invalid_agent_event")
+                answer = item["text"]
+    if state != "done":
         raise AgentError("incomplete_or_ambiguous_agent_run")
     try:
-        proposal = validate_proposal(strict_json(messages[0]))
-    except (ValueError, TypeError) as exc:
-        raise AgentError("invalid_agent_proposal") from exc
+        proposal = validate_proposal(strict_json(answer))
+    except (ValueError, TypeError, RecursionError):
+        raise AgentError("invalid_agent_proposal") from None
     fields = ("input_tokens", "cached_input_tokens", "output_tokens")
     if not isinstance(usage, dict) or any(type(usage.get(key)) is not int or usage[key] < 0 for key in fields):
         raise AgentError("missing_agent_usage")
