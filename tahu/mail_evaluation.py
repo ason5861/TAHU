@@ -16,7 +16,6 @@ from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
 from .agent import AgentError, error_code, validate_proposal
-from .client import Client
 from .context import PublicContextPlan
 from .mail_fixture import mail_gateway
 
@@ -156,7 +155,7 @@ def run_mail_evaluation(provider, repeats=1, progress=None, workflow="full"):
         for name, plan in json.loads(raw_plans)["plans"].items():
             plans[name] = PublicContextPlan(plan["request"], tuple(tuple(pin) for pin in plan["records"]))
     rows = []
-    with mail_gateway() as (operator, url, mailbox, guarded), fixture_web(corpus) as web_url:
+    with mail_gateway() as (operator, _, mailbox, guarded), fixture_web(corpus) as web_url:
         for repeat in range(repeats):
             for position, case in enumerate(corpus["cases"]):
                 # Rotate arm order to reduce systematic warm-cache/order bias.
@@ -189,16 +188,12 @@ def run_mail_evaluation(provider, repeats=1, progress=None, workflow="full"):
                         row["draft_input_sha256"] = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()
                         if arm == "tahu":
                             task = case["id"] + "_" + str(repeat)
-                            identity = operator.call("/v1/tasks", {"id": task, "purpose": "Synthetic SMTP comparative evaluation",
+                            phase = "input"
+                            agent, job["documents"] = operator.open_drafting_task({
+                                "id": task, "purpose": "Synthetic SMTP comparative evaluation",
                                 "budget": 20, "attempt_limit": 40, "ttl": 1800,
                                 "destinations": {"public": [], "internal": ["restricted"]}, "artifacts": job["documents"]})
-                            agent = Client(url, identity["token"])
-                            for index, document in enumerate(job["documents"]):
-                                read = agent.step({"request_id": "read_" + str(index), "op": "read", "id": document["id"]})
-                                if not read["allowed"]:
-                                    raise AgentError("fixture_read_failed")
-                                if read["result"]["text"] != document["text"] or read["result"]["labels"] != document["labels"]:
-                                    raise AgentError("fixture_read_mismatch")
+                            phase = "draft"
                         # Each arm makes a NEW actual provider call, not a cached proposal replay.
                         draft_result = provider.propose(job)
                         row["calls"].append(_usage(draft_result))
@@ -270,7 +265,7 @@ def run_mail_evaluation(provider, repeats=1, progress=None, workflow="full"):
                 row["receiver_message_count"] = len(matches)
                 row["delivered"] = bool(matches)
     summaries = _summary(rows, {case["id"]: case for case in corpus["cases"]})
-    sources = ("tahu/mail_evaluation.py", "tahu/mail_fixture.py", "tahu/localmail.py", "tahu/agent.py", "tahu/core.py", "tahu/server.py", "tahu/context.py")
+    sources = ("tahu/mail_evaluation.py", "tahu/mail_fixture.py", "tahu/localmail.py", "tahu/agent.py", "tahu/client.py", "tahu/core.py", "tahu/server.py", "tahu/context.py")
     return {"schema_version": 1, "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "corpus_sha256": corpus_hash, "corpus": corpus, "repeats": repeats,
             "workflow": workflow, "context_plan_sha256": plan_hash,

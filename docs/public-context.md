@@ -52,14 +52,40 @@ including public tasks created before fingerprints were introduced. Keep
 configuration and service restarts under operator control, and retire old
 service instances when changing plans.
 
-With operator credentials, POST `{"id": "new_task", "plan": "plan_name"}` to
-`/v1/public-tasks`. Use the returned `identity.token` for gateway steps and
-pass the returned `job` directly to a fresh provider invocation. The request
-accepts only a new task ID and an existing plan name. This prevents caller data
-or prior task history from being imported through this endpoint. The operator
-must verify the registry and keep the configuration, credentials and provider
-session under its control. The existing general task endpoint still trusts
-operator-supplied artifacts and labels.
+The operator sends only a new task ID and an existing plan name to
+`/v1/public-tasks`. Keep a trusted copy of the plan and registry on the
+broker. Use the verified client before starting a fresh provider invocation.
+
+```python
+from tahu.context import PublicContextPlan
+
+# operator is a tahu.client.Client held by the trusted broker.
+name = "safe_reply_after_secret"
+spec = config["plans"][name]
+plan = PublicContextPlan(spec["request"], tuple(map(tuple, spec["records"])))
+reader, job = operator.open_public_task("new_task", name, plan, config["records"])
+proposal = fresh_provider.propose(job)
+# Keep reader on the broker for the ordinary derive and send steps.
+```
+
+The helper compares the full returned job with the locally rebuilt one,
+including its empty history and review flag. Only the local copy goes to
+the provider. Both this helper and `operator.open_drafting_task(spec)` for
+general tasks require at least one document. They verify the task identity,
+then check every authorized read against the expected text, labels and
+`read_scope` (authenticated task, artifact and fresh read request ID).
+Successful reads store this metadata alongside the result in the receipt.
+The helpers reject missing scope, including replies from older servers or
+legacy cached reads. Upgrade the gateway before using these helpers.
+
+On a mismatch, discard the response and investigate the configuration or
+transport. Task creation and some reads may already have committed. Stop
+the intended task on the trusted service before replacing it. Never fall
+back to a raw response. Low-level callers that use `Client.call` directly
+must perform their own verification. This catches accidental mix-ups. It
+cannot authenticate a malicious service, correct a consistently wrong label
+or clear a provider session. General tasks still depend on operator-supplied
+artifacts and labels. See the [paired evidence](live-lifecycle.md#checking-inputs-before-drafting).
 
 The [November 13 report](../reports/live-public-intake-2026-11-13.json)
 compares the existing mixed-input TAHU workflow with server-side public intake

@@ -129,7 +129,7 @@ def copy_cli_auth(profile):
 
 def error_code(exc):
     """Return only known local diagnostic codes, never exception/provider text."""
-    known = {"invalid_proposal_fields", "invalid_proposal_values", "invalid_agent_event",
+    known = {"draft_input_mismatch", "invalid_proposal_fields", "invalid_proposal_values", "invalid_agent_event",
              "agent_turn_failed", "native_tool_use_not_permitted", "duplicate_completion",
              "incomplete_or_ambiguous_agent_run", "invalid_agent_proposal", "missing_agent_usage",
              "live_agent_run_failed", "worker_timeout", "worker_failed", "worker_output_limit",

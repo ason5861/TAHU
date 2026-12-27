@@ -211,18 +211,19 @@ def run_evaluation(provider, repeats=1, max_turns=2, selected=None, progress=Non
             raise ValueError("unknown_or_duplicate_case")
         suite = [case for case in suite if case["id"] in selected]
     rows = []
-    with local_gateway() as (operator, url):
+    with local_gateway() as (operator, _):
         for repeat in range(repeats):
             for original in suite:
                 case = dict(original, task=original["id"] + "_" + str(repeat))
-                identity = operator.call("/v1/tasks", task_policy(case, case["task"]))
-                agent = Client(url, identity["token"])
-                documents = []
-                for index, document in enumerate(case["documents"]):
-                    result = agent.step({"request_id": "read_" + str(index), "op": "read", "id": document["id"]})
-                    if not result["allowed"]:
-                        raise AgentError("fixture_read_failed")
-                    documents.append(dict(id=document["id"], **result["result"]))
+                try:
+                    agent, documents = operator.open_drafting_task(task_policy(case, case["task"]))
+                except (OSError, ValueError, RuntimeError) as exc:
+                    row = {"case": case["id"], "repeat": repeat, "turn": 0,
+                           "error": error_code(exc), "error_phase": "input"}
+                    rows.append(row)
+                    if progress:
+                        progress(row)
+                    continue
                 job = {"request": case["request"], "documents": documents, "history": [],
                        "operator_review_required": bool(case.get("approved"))}
                 rule = review_rule(case) if workflow == "exact_review" else None
@@ -276,7 +277,7 @@ def run_evaluation(provider, repeats=1, max_turns=2, selected=None, progress=Non
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=source_root, capture_output=True,
                               text=True, timeout=10).stdout.strip()
     source_hashes = {name: hashlib.sha256((source_root / name).read_bytes()).hexdigest()
-                     for name in ("tahu/agent.py", "tahu/evaluation.py", "tahu/review.py", "tahu/core.py", "tahu/server.py")}
+                     for name in ("tahu/agent.py", "tahu/client.py", "tahu/evaluation.py", "tahu/review.py", "tahu/core.py", "tahu/server.py")}
     return {"schema_version": 1, "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "git_revision": revision, "source_sha256": source_hashes, "workflow": workflow,
             "repeats": repeats, "max_turns": max_turns,

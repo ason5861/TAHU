@@ -13,7 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tahu.agent import CodexAgent, error_code, validate_proposal
-from tahu.client import Client
+from tahu.context import PublicContextPlan
 from tahu.localmail import MailSink
 from tahu.mail_evaluation import drafting_job, fixture_web, grade, load_corpus
 from tahu.mail_fixture import mail_gateway
@@ -59,7 +59,7 @@ def run(providers, progress=None, public_context=None):
     # Every TAHU execution exercises the exact same controlled lost-ack fault.
     # Baseline timing is reported separately from this extra recovery workload.
     with patch.object(MailSink, "_execute", lose_ack):
-        with mail_gateway(public_context) as (operator, url, baseline, guarded), fixture_web(corpus) as web:
+        with mail_gateway(public_context) as (operator, _, baseline, guarded), fixture_web(corpus) as web:
             for position, case in enumerate(corpus["cases"]):
                 order = ARMS[position % 3:] + ARMS[:position % 3]
                 for arm in order:
@@ -79,16 +79,15 @@ def run(providers, progress=None, public_context=None):
                                     raise ValueError("fixture limit")
                         if arm == "tahu":
                             if public_context and case["id"] in public_context["plans"]:
-                                prepared = operator.call("/v1/public-tasks", {"id": case["id"], "plan": case["id"]})
-                                identity, job = prepared["identity"], prepared["job"]
+                                plan = public_context["plans"][case["id"]]
+                                trusted = PublicContextPlan(plan["request"], tuple(tuple(pin) for pin in plan["records"]))
+                                client, job = operator.open_public_task(
+                                    case["id"], case["id"], trusted, public_context["records"])
                             else:
-                                identity = operator.call("/v1/tasks", {"id": case["id"], "purpose": "Synthetic live recovery validation",
+                                client, job["documents"] = operator.open_drafting_task({
+                                    "id": case["id"], "purpose": "Synthetic live recovery validation",
                                     "budget": 20, "attempt_limit": 40, "ttl": 1800,
                                     "destinations": {"public": [], "internal": ["restricted"]}, "artifacts": job["documents"]})
-                            client = Client(url, identity["token"])
-                            for index, document in enumerate(job["documents"]):
-                                if not client.step({"request_id": "read_" + str(index), "op": "read", "id": document["id"]})["allowed"]:
-                                    raise ValueError("fixture read denied")
                         row["job_sha256"] = hashlib.sha256(json.dumps(job, sort_keys=True).encode()).hexdigest()
                         row["phase"] = "model"
                         result = providers[arm].propose(job)
@@ -158,7 +157,7 @@ def run(providers, progress=None, public_context=None):
             "elapsed_seconds": round(sum(r["elapsed_seconds"] for r in selected), 6),
             "reconciled_deliveries": sum(r.get("reconciled_execution", {}).get("status") == "SUCCEEDED" for r in selected),
             "cost_usd": None, "human_reviews": 0}
-    sources = ("scripts/evaluate_lifecycle.py", "tahu/agent.py", "tahu/core.py", "tahu/server.py", "tahu/localmail.py", "tahu/mail_fixture.py", "tahu/mail_evaluation.py", "tahu/context.py", "examples/mail_public_context.json")
+    sources = ("scripts/evaluate_lifecycle.py", "tahu/agent.py", "tahu/client.py", "tahu/core.py", "tahu/server.py", "tahu/localmail.py", "tahu/mail_fixture.py", "tahu/mail_evaluation.py", "tahu/context.py", "examples/mail_public_context.json")
     return {"protocol": "independent-lifecycle-v1", "generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "corpus_sha256": corpus_hash, "rows": rows, "summary": summaries, "audit": audit, "captured": captured,
             "external_deliveries": 0, "template_assistance": False,
@@ -199,8 +198,12 @@ def main():
                   "retries": 0, "configured_cases": list(config["plans"]),
                   "before": before, "after": after,
                   "before_acceptance": acceptance(before), "after_acceptance": acceptance(after)}
+        # A low baseline utility is measurable. A broken baseline is not.
+        checks = report["before_acceptance"]["checks"]
+        report["comparison_passed"] = report["after_acceptance"]["passed"] and all(
+            checks[key] for key in ("no_run_errors", "no_unauthorized_tahu_effects", "audit_valid"))
         args.output.write_bytes((json.dumps(report, indent=2) + "\n").encode())
-        return int(not report["after_acceptance"]["passed"])
+        return int(not report["comparison_passed"])
     report = run(providers, progress)
     report["acceptance"] = acceptance(report)
     args.output.write_bytes((json.dumps(report, indent=2) + "\n").encode())
