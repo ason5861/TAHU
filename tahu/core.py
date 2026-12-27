@@ -204,6 +204,11 @@ class Gateway:
                 response = {"allowed": allowed, "reason": reason}
                 if payload is not None:
                     response["result"] = payload
+                if allowed and request["op"] == "read":
+                    # Store the authenticated scope with the original receipt.
+                    # Keep it outside result so it never becomes document text.
+                    response["read_scope"] = {"task": task_id, "artifact": request["id"],
+                                              "request_id": rid}
                 self.audit(db, {"event": "step", "task": task_id, "request_hash": fingerprint, "allowed": allowed, "reason": reason})
                 if valid_rid and cache:
                     db.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,?)", (task_id, rid, fingerprint, canonical(response)))
