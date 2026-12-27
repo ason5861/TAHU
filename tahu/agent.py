@@ -95,11 +95,14 @@ def proposal_environment(profile, user_home):
     A separate user home also excludes ~/.agents/skills. This is startup input
     minimization, not an OS filesystem or network isolation boundary.
     """
-    allowed = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "TEMP", "TMP",
+    allowed = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT",
                "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                "SSL_CERT_FILE", "SSL_CERT_DIR"}
     env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    # Windows and POSIX programs consult these variables in different orders.
+    scratch = str(user_home / "tmp")
     env.update(CODEX_HOME=str(profile), HOME=str(user_home), USERPROFILE=str(user_home),
+               TEMP=scratch, TMP=scratch, TMPDIR=scratch,
                APPDATA=str(user_home / "AppData" / "Roaming"),
                LOCALAPPDATA=str(user_home / "AppData" / "Local"))
     return env
@@ -251,7 +254,7 @@ class CodexAgent:
         with tempfile.TemporaryDirectory(prefix="tahu_agent_") as directory:
             root = Path(directory)
             profile, user_home, work = root / "profile", root / "user", root / "work"
-            for path in (profile, user_home, work):
+            for path in (profile, user_home, work, user_home / "tmp"):
                 path.mkdir(mode=0o700)
             copy_cli_auth(profile)
             env = proposal_environment(profile, user_home)
@@ -268,5 +271,6 @@ class CodexAgent:
                     "elapsed_seconds": round(time.perf_counter() - started, 6),
                     "model": self.model, "cli_version": self.version, "live": True,
                     "startup": {"profile": "temporary_auth_only", "user_home": "temporary",
+                                "temporary_directory": "per_proposal",
                                 "parent_environment": "os_network_allowlist",
                                 "runtime_context_attested": False}}
