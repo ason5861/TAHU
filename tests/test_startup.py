@@ -6,10 +6,32 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.probe_startup import MARKERS, capture_passed
 from tahu.agent import AgentError, CodexAgent, copy_cli_auth, proposal_environment
 
 
 class StartupTests(unittest.TestCase):
+    def test_isolated_capture_requires_all_markers_absent_and_no_tools(self):
+        clean = dict.fromkeys(MARKERS, False)
+        row = {"mode": "isolated_profile", "markers_in_submitted_request": clean, "tool_names": []}
+        self.assertTrue(capture_passed(row))
+        for key in MARKERS:
+            with self.subTest(key=key):
+                self.assertFalse(capture_passed(dict(row, markers_in_submitted_request={**clean, key: True})))
+        self.assertFalse(capture_passed(dict(row, markers_in_submitted_request={})))
+        self.assertFalse(capture_passed(dict(row, tool_names=["shell"])))
+
+    def test_legacy_capture_requires_global_and_profile_skill_metadata(self):
+        def passed(*present, tools=()):
+            return capture_passed({"mode": "legacy_inherited_profile", "tool_names": list(tools),
+                                   "markers_in_submitted_request": {key: key in present for key in MARKERS}})
+        for key in ("skill", "skill_name"):
+            self.assertTrue(passed("global", key))
+            self.assertFalse(passed(key))
+            self.assertFalse(passed("global", key, "config"))
+            self.assertFalse(passed("global", key, tools=["shell"]))
+        self.assertFalse(passed("global", "user_skill", "user_skill_name"))
+
     def agent(self):
         agent = CodexAgent.__new__(CodexAgent)
         agent.executable, agent.model, agent.timeout, agent.version = "codex", "test", 10, "test"

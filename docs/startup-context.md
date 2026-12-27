@@ -26,6 +26,18 @@ That rejection is expected, not a successful model completion. Missing or
 multiple requests fail the probe. No request body, headers or real user profile
 contents are published. The synthetic auth fixture is an empty JSON object.
 
+## Skill discovery on Windows, 2026-12-18
+
+With CLI `0.178.0-alpha.5`, the original probe failed its inherited-profile
+control. The request contained the synthetic profile skill's **name or path**,
+while its description marker was absent. The probe now records both signals
+separately. The inherited control requires the global instruction and at least
+one profile skill signal. The isolated request must contain none of the global,
+configuration, skill name or skill description markers. Neither mode may
+expose any tool definitions. The npm layout probe uses the same criteria.
+The presence of a name alone says nothing about loading the skill body.
+The user-home skill still lacks a positive control on this host.
+
 ## Windows npm discovery repair (2026-10-24)
 
 Christian's follow-up identified a startup compatibility issue: Python's

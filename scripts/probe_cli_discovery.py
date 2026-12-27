@@ -13,7 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from tahu.agent import CodexAgent, resolve_codex_executable
-from probe_startup import probe
+from scripts.probe_startup import capture_passed, probe
 
 
 def main():
@@ -49,11 +49,7 @@ def main():
             rows = [probe(agent, hardened, override) for override in (False, True) for hardened in (False, True)]
         if sentinel.exists():
             raise RuntimeError("npm_shim_executed")
-    success = old_rejects and all(
-        not any(row["markers_in_submitted_request"].values()) and not row["tool_names"]
-        if row["mode"] == "isolated_profile" else
-        row["markers_in_submitted_request"]["global"] and row["markers_in_submitted_request"]["skill"] and not row["tool_names"]
-        for row in rows)
+    success = old_rejects and all(capture_passed(row) for row in rows)
     report = {"generated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
               "success": success, "cli_version": agent.version,
               "fixture": "synthetic legacy npm layout with copied installed native binary; not an npm installation",

@@ -70,6 +70,16 @@ class PublicContextTests(unittest.TestCase):
                 with mail_gateway(config):
                     self.fail("invalid public context reached HTTP intake")
 
+    def test_conflicting_alias_prevents_server_start_among_public_copies(self):
+        config = public_intake_config()
+        course = config["records"][0]
+        config["records"].extend([dict(course, id="public_copy"),
+                                  dict(course, id="private_copy", labels=["restricted"]),
+                                  dict(course, id="another_public_copy")])
+        with self.assertRaises(Invalid):
+            with mail_gateway(config):
+                self.fail("conflicting classifications reached HTTP intake")
+
     def setUp(self):
         self.record = {"id": "course", "text": "Public course facts", "labels": []}
         self.plan = PublicContextPlan("Draft a public course email.",
@@ -95,9 +105,24 @@ class PublicContextTests(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.plan.job([])
 
+    def test_nonpublic_or_unclassified_alias_blocks_pinned_text_in_either_order(self):
+        for fields in ({}, {"labels": None}, {"labels": ["restricted"]}, {"labels": ["unknown"]},
+                       {"labels": ["untrusted"]}, {"labels": ["invented"]}, {"labels": ""}):
+            alias = {"id": "copy", "text": self.record["text"], **fields}
+            for records in ([alias, self.record], [self.record, alias]):
+                with self.subTest(fields=fields, first=records[0]["id"]), self.assertRaises(Invalid):
+                    self.plan.job(records)
+
+    def test_public_alias_and_unrelated_private_record_leave_job_unchanged(self):
+        alias = dict(self.record, id="copy")
+        private = {"id": "secret", "text": "SYNTHETIC_SECRET", "labels": ["restricted"]}
+        self.assertEqual(self.plan.job([alias, self.record, private]), self.plan.job([self.record]))
+
     def test_ambiguous_or_invalid_plans_fail_closed(self):
         with self.assertRaises(Invalid):
             self.plan.job([self.record, dict(self.record)])
+        with self.assertRaises(Invalid):
+            self.plan.job([self.record, {"id": "copy", "text": None, "labels": ["restricted"]}])
         for request, records in (("", self.plan.records), ("request", ()),
                                  ("request", (("course", "bad"),)),
                                  ("request", self.plan.records * 2)):
