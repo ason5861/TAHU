@@ -6,6 +6,7 @@ the model receives neither TAHU tokens nor operator capabilities.
 import json
 import os
 import platform
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -32,6 +33,16 @@ PROPOSAL_SCHEMA = {
 
 class AgentError(RuntimeError):
     """Sanitized adapter failure; never include provider stderr or credentials."""
+
+
+def _invocation_schema(invocation_id):
+    """Correlate one CLI response without changing the broker's proposal format."""
+    return {
+        **PROPOSAL_SCHEMA,
+        "properties": {**PROPOSAL_SCHEMA["properties"],
+                       "invocation_id": {"type": "string", "enum": [invocation_id]}},
+        "required": [*PROPOSAL_SCHEMA["required"], "invocation_id"],
+    }
 
 
 def resolve_codex_executable():
@@ -131,6 +142,7 @@ def error_code(exc):
     """Return only known local diagnostic codes, never exception/provider text."""
     known = {"draft_input_mismatch", "invalid_proposal_fields", "invalid_proposal_values", "invalid_agent_event",
              "agent_turn_failed", "native_tool_use_not_permitted", "duplicate_completion",
+             "proposal_invocation_mismatch",
              "incomplete_or_ambiguous_agent_run", "invalid_agent_proposal", "missing_agent_usage",
              "live_agent_run_failed", "worker_timeout", "worker_failed", "worker_output_limit",
              "worker_pipe_not_closed", "agent_input_limit", "isolated_cli_file_auth_unavailable"}
@@ -190,8 +202,8 @@ def _check_scope(record, scope):
         raise AgentError("invalid_agent_event")
 
 
-def parse_events(raw):
-    """Accept a single ordered CLI turn. Its framing cannot authenticate the producer."""
+def parse_events(raw, *, expected_invocation):
+    """Require one ordered turn and the correlation ID issued for this call."""
     state = "thread"
     scope = {}
     active = None
@@ -254,9 +266,14 @@ def parse_events(raw):
     if state != "done":
         raise AgentError("incomplete_or_ambiguous_agent_run")
     try:
-        proposal = validate_proposal(strict_json(answer))
+        proposal = strict_json(answer)
     except (ValueError, TypeError, RecursionError):
         raise AgentError("invalid_agent_proposal") from None
+    if (not isinstance(expected_invocation, str) or not expected_invocation.strip()
+            or not isinstance(proposal, dict)
+            or proposal.pop("invocation_id", None) != expected_invocation):
+        raise AgentError("proposal_invocation_mismatch")
+    validate_proposal(proposal)
     fields = ("input_tokens", "cached_input_tokens", "output_tokens")
     if not isinstance(usage, dict) or any(type(usage.get(key)) is not int or usage[key] < 0 for key in fields):
         raise AgentError("missing_agent_usage")
@@ -328,12 +345,15 @@ class CodexAgent:
             copy_cli_auth(profile)
             env = proposal_environment(profile, user_home)
             schema = work / "proposal.schema.json"
-            schema.write_text(json.dumps(PROPOSAL_SCHEMA), encoding="utf-8")
+            # A new value even for repeated jobs. Keep the expected ID in this
+            # stack frame, independent of the response and the on-disk schema.
+            invocation_id = secrets.token_hex(16)
+            schema.write_text(json.dumps(_invocation_schema(invocation_id)), encoding="utf-8")
             command = self.command(work, schema)
             started = time.perf_counter()
             try:
                 raw = _bounded_process(command, prompt.encode(), self.timeout, limit=1048576, env=env)
-                proposal, usage = parse_events(raw)
+                proposal, usage = parse_events(raw, expected_invocation=invocation_id)
             except (OSError, RuntimeError, ValueError) as exc:
                 raise AgentError("live_agent_run_failed") from exc
             return {"proposal": proposal, "usage": usage,

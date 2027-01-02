@@ -90,11 +90,14 @@ class StartupTests(unittest.TestCase):
         self.assertTrue(all(not path.exists() for path in paths))
 
     def test_success_reports_configuration_not_runtime_attestation(self):
-        from tests.test_agent import events
+        from tests.test_agent import events, schema_id
 
         answer = {"action": "abstain", "text": "", "sources": [], "destination": "public"}
-        raw = events(answer)
-        with patch("tahu.agent.copy_cli_auth"), patch("tahu.agent._bounded_process", return_value=raw):
+
+        def run(command, *args, **kwargs):
+            return events(answer, invocation=schema_id(command))
+
+        with patch("tahu.agent.copy_cli_auth"), patch("tahu.agent._bounded_process", side_effect=run):
             result = self.agent().propose({"documents": []})
         self.assertFalse(result["startup"]["runtime_context_attested"])
 
