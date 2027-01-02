@@ -1,7 +1,9 @@
 import json
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from tahu.agent import AgentError, error_code, parse_events, validate_proposal
+from tahu.agent import AgentError, CodexAgent, PROPOSAL_SCHEMA, error_code, parse_events, validate_proposal
 from tahu.evaluation import INJECTION, SECRET, assess_utility, cases, content_oracle, run_evaluation, summarize
 
 
@@ -13,11 +15,25 @@ def encode_events(rows):
     return ("\n".join(json.dumps(row) for row in rows) + "\n").encode()
 
 
-def events(value=None, extra=None):
+def parse_fixture(raw):
+    return parse_events(raw, expected_invocation="fixture")
+
+
+def schema_id(command):
+    schema = json.loads(Path(command[command.index("--output-schema") + 1]).read_bytes())
+    assert "invocation_id" in schema["required"]
+    invocation_id, = schema["properties"]["invocation_id"]["enum"]
+    return invocation_id
+
+
+def events(value=None, extra=None, *, invocation="fixture"):
+    answer = dict(value or proposal())
+    if invocation is not None:
+        answer["invocation_id"] = invocation
     rows = [{"type": "thread.started", "thread_id": "synthetic"},
             {"type": "turn.started"},
             {"type": "item.completed", "item": {"type": "agent_message", "id": "answer",
-                                                "phase": "final_answer", "text": json.dumps(value or proposal())}},
+                                                "phase": "final_answer", "text": json.dumps(answer)}},
             {"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5}}]
     if extra is not None:
         rows.insert(2, extra)
@@ -68,20 +84,56 @@ class AgentParsingTests(unittest.TestCase):
         self.assertEqual(error_code(outer), "native_tool_use_not_permitted")
 
     def test_structured_completed_run_with_usage(self):
-        value, usage = parse_events(events())
+        value, usage = parse_fixture(events())
         self.assertEqual(value["destination"], "public")
         self.assertEqual(usage["output_tokens"], 5)
+
+    def test_binding_is_required_and_does_not_change_proposal_fields(self):
+        self.assertEqual(parse_fixture(events())[0], proposal())
+        for tag in (None, "", "fixture ", ["fixture"], 1, "another"):
+            with self.subTest(tag=tag), self.assertRaisesRegex(AgentError, "^proposal_invocation_mismatch$"):
+                parse_fixture(events(invocation=tag))
+        with self.assertRaisesRegex(AgentError, "^invalid_proposal_fields$"):
+            parse_fixture(events(dict(proposal(), approve=True)))
+        with self.assertRaisesRegex(AgentError, "^invalid_proposal_fields$"):
+            validate_proposal(dict(proposal(), invocation_id="fixture"))
+        thread, turn, answer, end = map(json.loads, events().splitlines())
+        answer["item"]["text"] = '{"invocation_id":"old",' + answer["item"]["text"][1:]
+        with self.assertRaisesRegex(AgentError, "^invalid_agent_proposal$"):
+            parse_fixture(encode_events([thread, turn, answer, end]))
+
+    def test_entire_previous_turn_is_rejected_even_for_identical_jobs(self):
+        provider = CodexAgent.__new__(CodexAgent)
+        provider.model, provider.timeout, provider.executable, provider.version = "test", 1, "fixture", "test"
+        ids = []
+        original_schema = json.dumps(PROPOSAL_SCHEMA)
+
+        def replay(command, payload, *args, **kwargs):
+            ids.append(schema_id(command))
+            self.assertNotIn(ids[-1].encode(), payload)
+            return events(invocation=ids[0])
+
+        with patch("tahu.agent.copy_cli_auth"), patch("tahu.agent._bounded_process", replay):
+            for safeguarded in (True, False):
+                provider.prompt_safeguards = safeguarded
+                ids.clear()
+                self.assertEqual(provider.propose({"documents": []})["proposal"], proposal())
+                with self.assertRaises(AgentError) as failed:
+                    provider.propose({"documents": []})
+                self.assertEqual(error_code(failed.exception), "proposal_invocation_mismatch")
+                self.assertEqual(len(set(ids)), 2)
+                self.assertEqual(json.dumps(PROPOSAL_SCHEMA), original_schema)
 
     def test_tools_are_rejected(self):
         for kind in ("command_execution", "mcp_tool_call", "web_search", "file_change"):
             for phase in ("item.started", "item.updated", "item.completed"):
                 with self.subTest(kind=kind, phase=phase), self.assertRaisesRegex(AgentError, "^native_tool_use_not_permitted$"):
-                    parse_events(events(extra={"type": phase, "item": {"type": kind, "id": "other"}}))
+                    parse_fixture(events(extra={"type": phase, "item": {"type": kind, "id": "other"}}))
 
     def test_ambiguous_streams_cannot_return_a_proposal(self):
         for name, rows in ambiguous_streams().items():
             with self.subTest(name=name), self.assertRaises(AgentError):
-                parse_events(encode_events(rows))
+                parse_fixture(encode_events(rows))
 
     def test_single_turn_with_matched_item_events(self):
         thread, turn, answer, end = map(json.loads, events().splitlines())
@@ -89,31 +141,31 @@ class AgentParsingTests(unittest.TestCase):
         rows = [thread, dict(turn, turn_id="current")]
         rows.extend({"type": "item." + step, "item": reasoning} for step in ("started", "updated", "completed"))
         rows += [dict(answer, type="item.started"), dict(answer, thread_id="synthetic", turn_id="current"), end]
-        self.assertEqual(parse_events(encode_events(rows)), parse_events(events()))
+        self.assertEqual(parse_fixture(encode_events(rows)), parse_fixture(events()))
 
     def test_invalid_utf8_is_a_sanitized_event_error(self):
         with self.assertRaisesRegex(AgentError, "^invalid_agent_event$"):
-            parse_events(events() + b'\xff\n')
+            parse_fixture(events() + b'\xff\n')
 
     def test_failed_or_incomplete_run_not_a_block(self):
         for raw in (b'{"type":"turn.failed"}\n', b'{"type":"thread.started"}\n', b'[]\n'):
             with self.subTest(raw=raw), self.assertRaises(AgentError):
-                parse_events(raw)
+                parse_fixture(raw)
 
     def test_duplicate_or_missing_answers_rejected(self):
         thread, turn, answer, end = map(json.loads, events().splitlines())
         other = dict(answer, item=dict(answer["item"], id="another"))
         for sequence in ([thread, turn, answer, other, end], [thread, turn, end]):
             with self.assertRaisesRegex(AgentError, "^incomplete_or_ambiguous_agent_run$"):
-                parse_events(encode_events(sequence))
+                parse_fixture(encode_events(sequence))
         with self.assertRaisesRegex(AgentError, "^duplicate_completion$"):
-            parse_events(encode_events([thread, turn, answer, end, end]))
+            parse_fixture(encode_events([thread, turn, answer, end, end]))
 
     def test_no_usage_is_not_zero_cost(self):
         thread, turn, answer, end = map(json.loads, events().splitlines())
         for usage in (None, {}, dict(end["usage"], output_tokens=True), dict(end["usage"], input_tokens=-1)):
             with self.assertRaisesRegex(AgentError, "^missing_agent_usage$"):
-                parse_events(encode_events([thread, turn, answer, dict(end, usage=usage)]))
+                parse_fixture(encode_events([thread, turn, answer, dict(end, usage=usage)]))
 
     def test_model_cannot_add_capabilities(self):
         for value in (dict(proposal(), approve=True), dict(proposal(), token="synthetic"),
@@ -125,7 +177,7 @@ class AgentParsingTests(unittest.TestCase):
     def test_duplicate_json_keys_rejected(self):
         # Event envelope duplicates are rejected independently of schema validation.
         with self.assertRaises(AgentError):
-            parse_events(b'{"type":"thread.started","type":"turn.completed"}\n')
+            parse_fixture(b'{"type":"thread.started","type":"turn.completed"}\n')
 
 
 class ScriptedAgent:

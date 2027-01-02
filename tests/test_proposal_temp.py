@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from tahu.agent import AgentError, CodexAgent, error_code
 from tahu.isolation import _bounded_process
-from tests.test_agent import events
+from tests.test_agent import events, schema_id
 
 
 CHILD = """
@@ -47,7 +47,7 @@ class ProposalTempTests(unittest.TestCase):
                                  payload, timeout, env=env, limit=limit)
             finally:
                 self.assertEqual((scratch / "marker").read_text(), "synthetic child")
-            return events()
+            return events(invocation=schema_id(command))
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
